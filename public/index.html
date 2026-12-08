@@ -375,7 +375,7 @@ td.n{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--bone-
         <button class="quiet" id="pRestart" type="button">Restart</button>
         <button class="ghost" id="botBtn" type="button" aria-pressed="false">Let the computer play</button>
         <button class="quiet" id="swapBtn" type="button">Swap control sides</button>
-        <button class="quiet" id="camBtn" type="button" aria-pressed="true">Camera moves: on</button>
+        <button class="quiet" id="camBtn" type="button" aria-pressed="true">Camera: over the shoulder</button>
         <button class="quiet" id="ctrlBtn" type="button">Controls: drag</button>
         <button class="quiet" id="musicBtn" type="button">Music: on</button>
         <button class="quiet" id="sfxBtn" type="button">Sound effects: on</button>
@@ -450,6 +450,7 @@ const FOCUS = { x0: 140, y0: 420, x1: 825, y1: 1195 };
 // the flat world raster the per-frame layers are drawn into before being mapped onto the photo
 const FW = { x0: -260, x1: 620, y0: -330, y1: 720 };
 let VX = -100, VY = -100, VW = 560, VH = 760; // visible world rect
+let playBox = { t: 56, b: 464, l: 6, r: 354 };
 let camS = 1, dpr = 1, cssW = 360, cssH = 640, insets = { t: 0, r: 0, b: 0, l: 0 };
 // the checkered floor: 8 tiles of 55 units across, from the hinge (y 272) to the front edge (y 622)
 const TILES = { x0: -40, x1: 400, y0: 347, y1: 622 };
@@ -557,6 +558,7 @@ function resize(){
   const top = insets.t + 56, bottom = insets.b + (isTouch() && portrait ? 176 : 10);
   const left = insets.l + 6, right = insets.r + 6;
   const aw = Math.max(80, cssW - left - right), ah = Math.max(80, cssH - top - bottom);
+  playBox = { t: top, b: cssH - bottom, l: left, r: cssW - right };
   camS = Math.min(aw/(FOCUS.x1 - FOCUS.x0), ah/(FOCUS.y1 - FOCUS.y0));
   const acx = left + aw/2, acy = top + ah/2;
   VX = (FOCUS.x0 + FOCUS.x1)/2 - acx/camS; VY = (FOCUS.y0 + FOCUS.y1)/2 - acy/camS;
@@ -1932,60 +1934,101 @@ function drawClosed(alpha, sc){
 // ---------- multiplane camera ----------
 // built like an animation stand: a backlit far plane, the toy on the middle plane, and a near glass of
 // out-of-focus light. A camera above them leans, trucks in and out, pulls focus, rolls, and cuts with a capping shutter.
-const PLANE_FAR = 0.35, PLANE_NEAR = 1.9, FAR_M = 0.18;
-let rigM = null, farMix = null, farSharp = null, farSoft = null, nearOrbs = [], ash = [], camLast = performance.now();
-let camMove = !reduceMotion;
-try { const v = localStorage.getItem('cc-cam'); if (v) camMove = v === '1'; } catch(e){}
+// layers, back to front, each with its own scroll factor (1 = the board): sky 0.05 · peaks 0.12 · clouds 0.25 ·
+// mist 0.5 · BOARD 1 · foreground silhouettes and the glass of lights 1.6. Further layers fade into the horizon haze.
+const SKY_M = 0.45, FG_DEPTH = 1.6;
+const SKY_LAYERS = [ { key: 'sky', depth: 0.05 }, { key: 'peaks', depth: 0.12 }, { key: 'clouds', depth: 0.25, drift: 7 }, { key: 'mist', depth: 0.5 } ];
+let rigM = null, skyArt = {}, cloudTile = 0, fgArt = null, chainArt = null, nearOrbs = [], ash = [], camLast = performance.now();
+// camera: 'close' = over the shoulder, following Wren; 'full' = the whole board, gentle lean; 'still' = no camera motion
+let camMode = reduceMotion ? 'still' : 'close';
+try { const v = localStorage.getItem('cc-cam2'); if (v === 'close' || v === 'full' || v === 'still') camMode = v; } catch(e){}
+let camMove = camMode !== 'still';
 const rig = { cur: { ax: 180, ay: 320, px: 0, py: 0, z: 1, roll: 0 }, focus: .3, shut: 0, lb: 0, cut: -1, prev: 'closed', primed: false };
+function layerCanvas(r, wMul = 1 + 2*SKY_M){
+  const c = document.createElement('canvas'); c.width = Math.max(1, Math.round(cssW*wMul*r)); c.height = Math.max(1, Math.round(cssH*(1 + 2*SKY_M)*r));
+  const g = c.getContext('2d'); g.setTransform(r, 0, 0, r, 0, SKY_M*cssH*r); return [c, g];   // y = 0 is the top of the screen
+}
+const HAZE = [74, 59, 108];   // the horizon colour far layers fade into
+const hazed = (rgb, k, a = 1) => `rgba(${rgb.map((v, i) => Math.round(v + (HAZE[i] - v)*k)).join(',')},${a})`;
+function ridge(g, x0, x1, base, peak, seed, rough){
+  let sd = seed; const rnd = () => (sd = (sd*16807) % 2147483647)/2147483647;
+  const pts = [[x0, base]]; let x = x0, y = base - (base - peak)*.4;
+  while (x < x1){ x += 18 + rnd()*46; const k = rnd(); y = Math.max(peak, Math.min(base - 10, y + (k - .5)*rough*(k > .85 ? 2.4 : 1))); pts.push([x, y]); }
+  pts.push([x1, base]); return pts;
+}
 function buildPlanes(){
-  // far plane: baked once at half resolution, then a blurred copy for focus pulls
-  const r = dpr*0.5, W = Math.round(cssW*(1 + 2*FAR_M)*r), H = Math.round(cssH*(1 + 2*FAR_M)*r);
-  farSharp = document.createElement('canvas'); farSharp.width = W; farSharp.height = H;
-  const g = farSharp.getContext('2d');
-  g.setTransform(camS*r, 0, 0, camS*r, (FAR_M*cssW - VX*camS)*r, (FAR_M*cssH - VY*camS)*r);
-  const x0 = VX - FAR_M*cssW/camS - 10, y0 = VY - FAR_M*cssH/camS - 10, w = VW*(1 + 2*FAR_M) + 20, h = VH*(1 + 2*FAR_M) + 20;
-  // the sky layer: a storm over the castle, heavy cloud banks lit from inside
-  const tg = g.createLinearGradient(0, y0, 0, y0 + h);
-  tg.addColorStop(0, '#120f26'); tg.addColorStop(.45, '#2b2450'); tg.addColorStop(.75, '#4a3b6c'); tg.addColorStop(1, '#2a2246');
-  g.fillStyle = tg; g.fillRect(x0, y0, w, h);
-  let cs = 11; const crnd = () => (cs = (cs*16807) % 2147483647)/2147483647;
-  const cloudCols = ['70,58,112', '108,78,128', '28,24,50', '58,86,108', '132,96,140'];
-  for (let i = 0; i < 90; i++){
-    const cx = x0 + crnd()*w, cy = y0 + crnd()*h*0.85, rx = 120 + crnd()*300, ry = rx*(.32 + crnd()*.25), a = .12 + crnd()*.25;
-    const col = cloudCols[(crnd()*cloudCols.length) | 0];
-    g.save(); g.translate(cx, cy); g.scale(1, ry/rx);
-    const cg = g.createRadialGradient(-rx*.15, -rx*.2, rx*.1, 0, 0, rx);
-    cg.addColorStop(0, `rgba(${col},${a})`); cg.addColorStop(1, `rgba(${col},0)`);
-    g.fillStyle = cg; g.beginPath(); g.arc(0, 0, rx, 0, 7); g.fill(); g.restore();
-  }
-  // faint pink glow where the storm has been striking
-  for (let i = 0; i < 5; i++){
-    const cx = x0 + crnd()*w, cy = y0 + crnd()*h*0.5, rr = 160 + crnd()*200;
-    const pg = g.createRadialGradient(cx, cy, 0, cx, cy, rr); pg.addColorStop(0, 'rgba(230,120,190,.16)'); pg.addColorStop(1, 'rgba(230,120,190,0)');
-    g.fillStyle = pg; g.fillRect(cx - rr, cy - rr, rr*2, rr*2);
-  }
-  // the backlight: a pale glow behind the lid so the toy has a rim of light
-  const bl = g.createRadialGradient(482, 560, 140, 482, 560, 720);
-  bl.addColorStop(0, 'rgba(255,230,240,.42)'); bl.addColorStop(.55, 'rgba(255,230,240,.12)'); bl.addColorStop(1, 'rgba(255,230,240,0)');
-  g.fillStyle = bl; g.fillRect(x0, y0, w, h);
-  // dust on the glass of the base plane
-  let sd = 7; const rnd = () => (sd = (sd*16807) % 2147483647)/2147483647;
-  for (let i = 0; i < 90; i++){ g.fillStyle = `rgba(255,240,250,${.08 + rnd()*.18})`; g.fillRect(x0 + rnd()*w, y0 + rnd()*h, 2 + rnd()*2, 2 + rnd()*2); }
-  farSoft = document.createElement('canvas'); farSoft.width = W; farSoft.height = H;
-  const sg = farSoft.getContext('2d');
-  if ('filter' in sg){ sg.filter = `blur(${Math.max(3, 9*r)}px)`; sg.drawImage(farSharp, 0, 0); sg.filter = 'none'; }
-  else { const t = document.createElement('canvas'); t.width = Math.max(1, W >> 3); t.height = Math.max(1, H >> 3); t.getContext('2d').drawImage(farSharp, 0, 0, t.width, t.height); sg.imageSmoothingQuality = 'high'; sg.drawImage(t, 0, 0, W, H); }
-  // near glass: big soft lights near the frame edges, and fine ash drifting up across everything
-  nearOrbs = []; const m = Math.min(cssW, cssH), cols = ['255,214,130', '167,123,255', '255,120,140', '236,228,214'];
+  const W = cssW, H = cssH, X0 = -SKY_M*W, X1 = (1 + SKY_M)*W, Y0 = -SKY_M*H, Y1 = (1 + SKY_M)*H, r = dpr*0.5, m = Math.min(W, H);
+  let sd = 11; const rnd = () => (sd = (sd*16807) % 2147483647)/2147483647;
+  // 1 · sky: deep gradient, stars, a hazy moon (scroll 0.05)
+  { const [c, g] = layerCanvas(r); g.translate(SKY_M*W, 0);
+    const tg = g.createLinearGradient(0, Y0, 0, Y1); tg.addColorStop(0, '#0b0920'); tg.addColorStop(.45, '#241d48'); tg.addColorStop(.72, '#4a3b6c'); tg.addColorStop(1, '#2a2246');
+    g.fillStyle = tg; g.fillRect(X0, Y0, X1 - X0, Y1 - Y0);
+    for (let i = 0; i < 140; i++){ const y = Y0 + rnd()*(H*.55 - Y0); g.fillStyle = `rgba(255,244,255,${.15 + rnd()*.5*(1 - (y - Y0)/(H*.6 - Y0))})`; const z = rnd() < .9 ? 1 : 2; g.fillRect(X0 + rnd()*(X1 - X0), y, z, z); }
+    const mx = W*.8, my = H*.1, mr = m*.075;
+    const mg = g.createRadialGradient(mx, my, mr*.6, mx, my, mr*5); mg.addColorStop(0, 'rgba(255,236,246,.35)'); mg.addColorStop(1, 'rgba(255,236,246,0)'); g.fillStyle = mg; g.fillRect(mx - mr*5, my - mr*5, mr*10, mr*10);
+    g.fillStyle = 'rgba(244,232,246,.92)'; g.beginPath(); g.arc(mx, my, mr, 0, 7); g.fill();
+    g.fillStyle = 'rgba(190,170,210,.35)'; g.beginPath(); g.arc(mx - mr*.3, my - mr*.15, mr*.22, 0, 7); g.arc(mx + mr*.35, my + mr*.3, mr*.14, 0, 7); g.fill();
+    skyArt.sky = c; }
+  // 2 · peaks: two mountain ridges with a ruined spire, faded hard into the haze (scroll 0.12)
+  { const [c, g] = layerCanvas(r); g.translate(SKY_M*W, 0);
+    for (const [base, peak, seed, rough, rgb, k] of [[H*.62, H*.24, 5, 70, [42, 30, 70], .62], [H*.78, H*.38, 9, 60, [24, 17, 44], .38]]){
+      const pts = ridge(g, X0, X1, Y1, peak, seed, rough);
+      g.beginPath(); g.moveTo(pts[0][0], pts[0][1]); for (const q of pts) g.lineTo(q[0], q[1]); g.closePath();
+      const fg = g.createLinearGradient(0, peak, 0, base + H*.2); fg.addColorStop(0, hazed(rgb, k)); fg.addColorStop(1, hazed(rgb, Math.min(1, k + .3)));
+      g.fillStyle = fg; g.fill();
+      g.strokeStyle = `rgba(214,190,240,${.22 - k*.15})`; g.lineWidth = 1.2; g.beginPath(); for (let i = 1; i < pts.length - 1; i++) g.lineTo(pts[i][0], pts[i][1]); g.stroke();
+    }
+    // a ruined spire on the near ridge, right of centre
+    const sx = W*.9, sy = H*.42; g.fillStyle = hazed([24, 17, 44], .4);
+    g.fillRect(sx - 7, sy - 44, 14, 60); g.beginPath(); g.moveTo(sx - 10, sy - 44); g.lineTo(sx, sy - 74); g.lineTo(sx + 10, sy - 44); g.fill();
+    g.fillRect(sx - 20, sy - 20, 8, 36); g.fillStyle = 'rgba(255,170,90,.55)'; g.fillRect(sx - 2, sy - 30, 4, 6);
+    skyArt.peaks = c; }
+  // 3 · clouds: a horizontally tiling cloud bank that drifts and loops without a seam (scroll 0.25)
+  { cloudTile = W*1.4; const [c, g] = layerCanvas(r, 1.4); const T = cloudTile;
+    const cols = [[70, 58, 112], [108, 78, 128], [28, 24, 50], [58, 86, 108], [132, 96, 140]];
+    const blob = (x, y, rx, ry, rgb, a, k) => { for (const ox of [-T, 0, T]){ g.save(); g.translate(x + ox, y); g.scale(1, ry/rx); const cg = g.createRadialGradient(-rx*.15, -rx*.2, rx*.1, 0, 0, rx); cg.addColorStop(0, hazed(rgb, k, a)); cg.addColorStop(1, hazed(rgb, k, 0)); g.fillStyle = cg; g.beginPath(); g.arc(0, 0, rx, 0, 7); g.fill(); g.restore(); } };
+    for (let i = 0; i < 70; i++){ const y = Y0 + rnd()*(H*.5 - Y0); blob(rnd()*T, y, 90 + rnd()*220, 0, cols[(rnd()*5) | 0], .14 + rnd()*.24, .25); }
+    for (let i = 0; i < 26; i++){ const y = H*(.5 + rnd()*.28); blob(rnd()*T, y, 120 + rnd()*200, 0, cols[(rnd()*5) | 0], .16 + rnd()*.2, .5); }
+    for (let i = 0; i < 5; i++){ const x = rnd()*T, y = Y0*.3 + rnd()*H*.35, rr = 120 + rnd()*160; for (const ox of [-T, 0, T]){ const pg = g.createRadialGradient(x + ox, y, 0, x + ox, y, rr); pg.addColorStop(0, 'rgba(230,120,190,.14)'); pg.addColorStop(1, 'rgba(230,120,190,0)'); g.fillStyle = pg; g.fillRect(x + ox - rr, y - rr, rr*2, rr*2); } }
+    skyArt.clouds = c; }
+  // 4 · mist: the backlight that rims the castle, and a low bank of fog behind it (scroll 0.5)
+  { const [c, g] = layerCanvas(dpr*.5); g.translate(SKY_M*W, 0);
+    const lx = (482 - VX)*camS, ly = (560 - VY)*camS, lr = 720*camS;
+    const bl = g.createRadialGradient(lx, ly, lr*.2, lx, ly, lr); bl.addColorStop(0, 'rgba(255,230,240,.42)'); bl.addColorStop(.55, 'rgba(255,230,240,.12)'); bl.addColorStop(1, 'rgba(255,230,240,0)');
+    g.fillStyle = bl; g.fillRect(X0, Y0, X1 - X0, Y1 - Y0);
+    const fg = g.createLinearGradient(0, H*.62, 0, Y1); fg.addColorStop(0, 'rgba(120,100,160,0)'); fg.addColorStop(.4, 'rgba(120,100,160,.22)'); fg.addColorStop(1, 'rgba(60,46,96,.5)');
+    g.fillStyle = fg; g.fillRect(X0, H*.62, X1 - X0, Y1 - H*.62);
+    skyArt.mist = c; }
+  // 5 · foreground silhouettes, out of focus at the frame edges (scroll 1.6): a stone arch on the right, a candle stand bottom left
+  { const fr = dpr*.75, M = .12, c = document.createElement('canvas'); c.width = Math.round(W*(1 + 2*M)*fr); c.height = Math.round(H*(1 + 2*M)*fr);
+    const g = c.getContext('2d'); if ('filter' in g) g.filter = `blur(${2.2*fr}px)`; g.setTransform(fr, 0, 0, fr, M*W*fr, M*H*fr);
+    const dark = '#0a0614', rim = 'rgba(167,123,255,.4)';
+    // the arch: a stone pier up the right edge whose arch curves away over the top
+    const pw = Math.max(20, W*.07), px = W - pw*1.1;
+    g.fillStyle = dark; g.fillRect(px, H*.28, pw*2, H*.9);
+    g.beginPath(); g.moveTo(px, H*.3); g.quadraticCurveTo(px - W*.05, -H*.02, px - W*.32, -H*.12); g.lineTo(px - W*.32, -H*.2); g.lineTo(W + 40, -H*.2); g.lineTo(W + 40, H*.3); g.closePath(); g.fill();
+    g.strokeStyle = rim; g.lineWidth = 1.5; g.beginPath(); g.moveTo(px, H*1.1); g.lineTo(px, H*.3); g.quadraticCurveTo(px - W*.05, -H*.02, px - W*.32, -H*.12); g.stroke();
+    g.strokeStyle = 'rgba(60,44,90,.6)'; g.lineWidth = 1; for (let y = H*.33; y < H*1.1; y += 22){ g.beginPath(); g.moveTo(px + 3, y); g.lineTo(px + pw*2, y); g.stroke(); }
+    // the candle stand, bottom left
+    const cx = W*.06; g.fillStyle = dark; g.fillRect(cx - 3, H*.8, 6, H*.4); g.fillRect(cx - 16, H*.79, 32, 7);
+    g.fillStyle = '#1c1426'; g.fillRect(cx - 6, H*.745, 12, H*.05);
+    g.strokeStyle = rim; g.beginPath(); g.moveTo(cx + 3, H*1.1); g.lineTo(cx + 3, H*.8); g.stroke();
+    fgArt = { c, M };
+    // one hanging chain, drawn once and swung live
+    const cc = document.createElement('canvas'), L = H*.22, cw = 26; cc.width = Math.round(cw*fr); cc.height = Math.round(L*fr);
+    const h = cc.getContext('2d'); if ('filter' in h) h.filter = `blur(${1.6*fr}px)`; h.setTransform(fr, 0, 0, fr, 0, 0);
+    h.strokeStyle = '#0d0818'; h.lineWidth = 3.4;
+    for (let y = 4, i = 0; y < L - 8; y += 11, i++){ h.beginPath(); if (i % 2) h.ellipse(cw/2, y, 2, 6, 0, 0, 7); else h.ellipse(cw/2, y, 5.5, 7, 0, 0, 7); h.stroke(); }
+    h.fillStyle = '#0d0818'; h.beginPath(); h.arc(cw/2, L - 9, 7, 0, 7); h.fill();
+    chainArt = { c: cc, w: cw, h: L }; }
+  // the glass in front: big soft lights near the frame edges, and fine ash drifting up across everything
+  nearOrbs = []; const cols = ['255,214,130', '167,123,255', '255,120,140', '236,228,214'];
   for (let i = 0; i < 11; i++){
     const side = i % 4, a = Math.random(), b = Math.random();
     const x = side === 0 ? a*.14 : side === 1 ? .86 + a*.14 : a, y = side === 2 ? b*.12 : side === 3 ? .88 + b*.12 : b;
-    nearOrbs.push({ x: x*cssW, y: y*cssH, r: m*(.05 + Math.random()*.1), c: cols[i % 4], a: .04 + Math.random()*.06, ph: Math.random()*6, sp: .15 + Math.random()*.3 });
+    nearOrbs.push({ x: x*W, y: y*H, r: m*(.05 + Math.random()*.1), c: cols[i % 4], a: .04 + Math.random()*.06, ph: Math.random()*6, sp: .15 + Math.random()*.3 });
   }
-  // the usual mix of the two, so a normal frame draws the far plane once
-  farMix = document.createElement('canvas'); farMix.width = W; farMix.height = H;
-  const xg = farMix.getContext('2d'); xg.drawImage(farSoft, 0, 0); xg.globalAlpha = .7; xg.drawImage(farSharp, 0, 0);
-  ash = []; for (let i = 0; i < 18; i++) ash.push({ x: Math.random()*cssW, y: Math.random()*cssH, r: .8 + Math.random()*1.6, v: 6 + Math.random()*12, ph: Math.random()*6 });
+  ash = []; for (let i = 0; i < 18; i++) ash.push({ x: Math.random()*W, y: Math.random()*H, r: .8 + Math.random()*1.6, v: 6 + Math.random()*12, ph: Math.random()*6 });
 }
 const ease = (cur, tgt, rate, dt) => cur + (tgt - cur)*(1 - Math.exp(-rate*dt));
 function toScr(P){ return { x: (P.x - VX)*camS, y: (P.y - VY)*camS }; }
@@ -1993,16 +2036,32 @@ function camTarget(){
   const T = { ax: cssW/2, ay: cssH/2, px: 0, py: 0, z: 1, roll: 0, focus: .3, lb: 0, rate: 3 };
   if (!camMove || !ready || !hero || !(state === 'play' || state === 'won' || state === 'ending' || state === 'defeat')) return T;
   const H = toScr(proj(hero.x, hero.y)), B = toScr(proj(boss.x, boss.y - 70));
-  // follow: lean toward Wren and breathe in a touch
-  T.ax = H.x; T.ay = H.y; T.z = 1.025; T.px = -(H.x - cssW/2)*0.08; T.py = -(H.y - cssH/2)*0.05;
-  const blood = boss.fury;
-  if (blood) T.roll = Math.sin(time*.55)*0.012;
-  if (slowT > 0){ T.z = 1.07; T.focus = 1; T.rate = 5; }
   const cine = state === 'won' || state === 'ending' || state === 'defeat';
+  if (camMode === 'close' && !cine){
+    // over the shoulder: Wren low and a little left of centre, Dracula always in frame ahead, the camera leaning where Wren is going
+    const top = playBox.t + 96, bot = playBox.b - 26, gap = Math.max(40, H.y - B.y);
+    let z = Math.max(1.0, Math.min(1.65, (bot - top)/gap));
+    if (slowT > 0) z = Math.min(1.8, z*1.08);
+    const lead = Math.max(-1, Math.min(1, (hero.ivx || 0)/SPEED)), wl = cssW*.08, wr = cssW*.92;
+    let tx = cssW*.42 + lead*cssW*.08;
+    for (let k = 0; k < 6; k++){   // keep Wren and Dracula both on screen, pulling back if they can't fit
+      const dxz = z*(B.x - H.x), lo = Math.max(cssW*.14, wl - dxz), hi = Math.min(cssW*.86, wr - dxz);
+      if (lo <= hi){ tx = Math.max(lo, Math.min(hi, tx)); break; }
+      z = Math.max(1, z - .1);
+    }
+    T.ax = H.x; T.ay = H.y; T.z = z; T.px = tx - H.x; T.py = bot - H.y; T.rate = 4.2;
+    T.roll = -lead*0.035 + (boss.fury ? Math.sin(time*.55)*0.012 : 0);   // bank into the strafe
+    if (slowT > 0){ T.focus = 1; T.rate = 6; }
+  } else {
+    // full board: lean toward Wren and breathe in a touch
+    T.ax = H.x; T.ay = H.y; T.z = 1.025; T.px = -(H.x - cssW/2)*0.08; T.py = -(H.y - cssH/2)*0.05;
+    if (boss.fury) T.roll = Math.sin(time*.55)*0.012;
+    if (slowT > 0){ T.z = 1.07; T.focus = 1; T.rate = 5; }
+    const lim = cssW*0.07; T.px = Math.max(-lim, Math.min(lim, T.px)); T.py = Math.max(-lim, Math.min(lim, T.py));
+  }
   if (cine){ T.ax = B.x; T.ay = B.y; T.z = 1.22; T.px = (cssW/2 - B.x)*0.9; T.py = (cssH*0.44 - B.y)*0.9; T.focus = .8; T.lb = .06; T.rate = 1.6; }
   // a jolt on big hits
   if (shake > 0) T.z += Math.min(.3, shake)*0.08;
-  const lim = cine ? Math.max(cssW, cssH)*0.3 : cssW*0.07; T.px = Math.max(-lim, Math.min(lim, T.px)); T.py = Math.max(-lim, Math.min(lim, T.py));
   return T;
 }
 function updateRig(dt){
@@ -2075,21 +2134,27 @@ function drawBolts(sc, blood){
   }
   sc.restore();
 }
+function drawLayer(sc, key, depth, rollK, ox = 0){
+  const a = skyArt[key]; if (!a) return;
+  sc.save(); planeXf(sc, depth, rollK);
+  const w = a.width/(dpr*.5), h = a.height/(dpr*.5);
+  if (key === 'clouds'){ const T = cloudTile; let x = -SKY_M*cssW - (((ox % T) + T) % T); for (; x < (1 + SKY_M)*cssW; x += T) sc.drawImage(a, x, -SKY_M*cssH, T, h); }
+  else sc.drawImage(a, -SKY_M*cssW, -SKY_M*cssH, w, h);
+  sc.restore();
+}
 function drawFar(sc, dt = 0){
   sc.setTransform(dpr, 0, 0, dpr, 0, 0);
-  if (!farMix){ sc.fillStyle = '#2f2658'; sc.fillRect(0, 0, cssW, cssH); return; }
-  sc.save(); planeXf(sc, PLANE_FAR, .5);
-  const X = -FAR_M*cssW, Y = -FAR_M*cssH, W = cssW*(1 + 2*FAR_M), H = cssH*(1 + 2*FAR_M);
-  if (Math.abs(rig.focus - .3) < .04) sc.drawImage(farMix, X, Y, W, H);
-  else {
-    sc.drawImage(farSoft, X, Y, W, H);
-    const sharp = Math.max(0, 1 - rig.focus);
-    if (sharp > .02){ sc.globalAlpha = sharp; sc.drawImage(farSharp, X, Y, W, H); sc.globalAlpha = 1; }
-  }
-  // live parts of the far plane, in board coordinates: lightning, low mist sliding past, and the moon going red
-  sc.transform(camS, 0, 0, camS, -VX*camS, -VY*camS);
+  if (!skyArt.sky){ sc.fillStyle = '#2f2658'; sc.fillRect(0, 0, cssW, cssH); return; }
   const t = performance.now()/1000;
-  drawBolts(sc, stormStep(dt));
+  drawLayer(sc, 'sky', .05, .2);
+  drawLayer(sc, 'peaks', .12, .3);
+  drawLayer(sc, 'clouds', .25, .4, (camMove ? t : 0)*7);
+  // lightning lives in the cloud layer
+  sc.save(); planeXf(sc, .25, .4); sc.transform(camS, 0, 0, camS, -VX*camS, -VY*camS);
+  drawBolts(sc, stormStep(dt)); sc.restore();
+  drawLayer(sc, 'mist', .5, .6);
+  // live parts of the mist layer, in board coordinates: low fog sliding past, the dawn, the red glow when he is desperate
+  sc.save(); planeXf(sc, .5, .6); sc.transform(camS, 0, 0, camS, -VX*camS, -VY*camS);
   for (let i = 0; i < 3; i++){
     const mx = 482 + Math.sin(t*0.06 + i*2.1)*(camMove ? 320 : 0), my = 1180 + i*80 - 700*(i === 1), rx = 560, ry = 70;
     sc.save(); sc.translate(mx, my); sc.scale(1, ry/rx);
@@ -2098,21 +2163,42 @@ function drawFar(sc, dt = 0){
   }
   if (endKind === 'dawn' && (state === 'ending' || state === 'won')){
     const k = Math.min(1, (state === 'won' ? END_T : endT)/3);
-    const dg = sc.createLinearGradient(0, VY - 300, 0, VY + VH);
+    const dg = sc.createLinearGradient(0, VY - 600, 0, VY + VH);
     dg.addColorStop(0, `rgba(255,170,110,${.45*k})`); dg.addColorStop(.6, `rgba(255,120,140,${.25*k})`); dg.addColorStop(1, 'rgba(255,120,140,0)');
-    sc.fillStyle = dg; sc.fillRect(-300, -600, 1560, 2200);
+    sc.fillStyle = dg; sc.fillRect(VX - VW, VY - VH, VW*3, VH*3);
   }
   if (ready && boss && (boss.fury || state === 'defeat') && state !== 'won' && state !== 'closed'){
     const rg = sc.createRadialGradient(482, 560, 120, 482, 560, 700);
     rg.addColorStop(0, `rgba(255,40,70,${.30 + Math.sin(t*2)*.08})`); rg.addColorStop(1, 'rgba(255,40,70,0)');
-    sc.fillStyle = rg; sc.fillRect(-300, -300, 1560, 1700);
+    sc.fillStyle = rg; sc.fillRect(VX - VW, VY - VH, VW*3, VH*3);
   }
   sc.restore();
 }
+// foreground: anchored to the frame but sliding against the board (scroll 1.6), so it stays at the edges
+function fgXf(sc, k = FG_DEPTH - 1, rollK = 1.3){
+  const c = rig.cur, ox = Math.max(-28, Math.min(28, c.px*k*.5)), oy = Math.max(-22, Math.min(22, c.py*k*.5)), z = 1 + (c.z - 1)*.12;
+  sc.translate(cssW/2 + ox, cssH/2 + oy); sc.rotate(c.roll*rollK); sc.scale(z, z); sc.translate(-cssW/2, -cssH/2);
+}
 function drawNear(sc, dt){
   sc.setTransform(dpr, 0, 0, dpr, 0, 0);
-  sc.save(); planeXf(sc, PLANE_NEAR, 1.2);
   const t = performance.now()/1000, f = rig.focus, mv = camMove ? 1 : 0;
+  // solid silhouettes in front of the board: chains, a stone arch, a candle (only once the playset is open)
+  if (fgArt && ready && state !== 'closed'){
+    sc.save(); fgXf(sc);
+    const a = fgArt, fr = dpr*.75;
+    sc.drawImage(a.c, -a.M*cssW, -a.M*cssH, a.c.width/fr, a.c.height/fr);
+    for (const [x, len, ph] of [[cssW*.36, .8, 0], [cssW*.72, .55, 2.1]]){
+      sc.save(); sc.translate(x, -6); sc.rotate(Math.sin(t*.9 + ph)*.05*mv + (rig.cur.roll || 0)*.6);
+      sc.drawImage(chainArt.c, -chainArt.w/2, 0, chainArt.w, chainArt.h*len); sc.restore();
+    }
+    // the candle's flame flickers and glows
+    const fx = cssW*.06, fy = cssH*.735, fl = .85 + Math.sin(t*13)*.08 + Math.sin(t*7.3)*.06;
+    const fg = sc.createRadialGradient(fx, fy, 1, fx, fy, 46*fl); fg.addColorStop(0, 'rgba(255,214,130,.55)'); fg.addColorStop(1, 'rgba(255,214,130,0)');
+    sc.globalCompositeOperation = 'lighter'; sc.fillStyle = fg; sc.fillRect(fx - 50, fy - 50, 100, 100);
+    sc.fillStyle = 'rgba(255,236,190,.9)'; sc.beginPath(); sc.ellipse(fx, fy - 2, 3.2*fl, 7*fl, 0, 0, 7); sc.fill();
+    sc.globalCompositeOperation = 'source-over'; sc.restore();
+  }
+  sc.save(); fgXf(sc, 0.9, 1.2);
   sc.globalCompositeOperation = 'lighter';
   for (const o of nearOrbs){
     const x = o.x + Math.sin(t*o.sp + o.ph)*14*mv, y = o.y + Math.cos(t*o.sp*.8 + o.ph)*10*mv, r = o.r*(1 + f*.35), a = o.a*(1 + f*.9);
@@ -2135,6 +2221,27 @@ function drawNear(sc, dt){
     sc.fillStyle = 'rgba(255,214,130,.35)'; sc.fillRect(0, hgt - 1, cssW, 1); sc.fillRect(0, cssH - hgt, cssW, 1);
   }
 }
+// with the close camera some shots start off screen: an arrow on the edge shows each one heading for Wren
+function drawEdgeArrows(sc){
+  const c = rig.cur, co = Math.cos(c.roll), si = Math.sin(c.roll), m = 14, top = playBox.t + 8, bot = playBox.b - 8, list = [];
+  for (const b of bullets){
+    if (b.own !== 'boss' || hiddenInDark(b)) continue;
+    const dx = hero.x - b.x, dy = hero.y - b.y, d = Math.hypot(dx, dy);
+    if (d > 300 || (b.vx*dx + b.vy*dy) <= 0) continue;   // only shots on their way to Wren
+    const P = proj(b.x, b.y), S = toScr(P); S.y -= LIFT*P.s*camS;
+    const rx = (S.x - c.ax)*c.z, ry = (S.y - c.ay)*c.z, x = c.ax + c.px + rx*co - ry*si, y = c.ay + c.py + rx*si + ry*co;
+    if (x > m && x < cssW - m && y > top && y < bot) continue;
+    list.push({ x, y, d, col: b.kind === 'shadow' ? '167,123,255' : '255,59,78' });
+  }
+  list.sort((a, b) => a.d - b.d);
+  const H = toScr(proj(hero.x, hero.y)), hx = c.ax + c.px, hy = c.ay + c.py;
+  for (const a of list.slice(0, 10)){
+    const ex = Math.max(m, Math.min(cssW - m, a.x)), ey = Math.max(top, Math.min(bot, a.y)), ang = Math.atan2(hy - ey, hx - ex), k = 1 - a.d/300;
+    sc.save(); sc.translate(ex, ey); sc.rotate(ang); sc.globalAlpha = .35 + k*.6;
+    sc.fillStyle = `rgba(${a.col},1)`; sc.strokeStyle = 'rgba(10,6,20,.8)'; sc.lineWidth = 1.5;
+    sc.beginPath(); sc.moveTo(9, 0); sc.lineTo(-6, -6.5); sc.lineTo(-3, 0); sc.lineTo(-6, 6.5); sc.closePath(); sc.fill(); sc.stroke(); sc.restore();
+  }
+}
 // the screen transform with the camera's move folded in (device pixels)
 function rigSet(c, a, b, cc, d, e, f){
   if (!rigM){ c.setTransform(a, b, cc, d, e, f); return; }
@@ -2147,9 +2254,9 @@ function draw(){
   // a device that can't keep up gets a still camera for the rest of the visit
   if (camMove && state === 'play' && !document.hidden){
     slowEma += (rdt - slowEma)*0.05; slowFor = slowEma > 1/38 ? slowFor + rdt : 0;
-    if (slowFor > 3){ camMove = false; camAuto = true; if (typeof syncCam === 'function') syncCam(); }
+    if (slowFor > 3){ camMove = false; camMode = 'still'; camAuto = true; if (typeof syncCam === 'function') syncCam(); }
   }
-  if (!farMix) buildPlanes();
+  if (!skyArt.sky) buildPlanes();
   updateRig(rdt);
   const sc = screenCtx;
   drawFar(sc, rdt);
@@ -2176,6 +2283,7 @@ function draw(){
     }
   } finally { rigM = null; }
   drawNear(sc, rdt);
+  if (camMode === 'close' && state === 'play' && !paused) drawEdgeArrows(sc);
   if (freezeT > 0 && (state === 'ending' || state === 'defeat')){ sc.setTransform(dpr, 0, 0, dpr, 0, 0); sc.fillStyle = `rgba(${flashCol},${(freezeT/FREEZE_T)*(reduceMotion ? .2 : .55)})`; sc.fillRect(0, 0, cssW, cssH); }
 }
 
@@ -2539,7 +2647,7 @@ const pad = $('pad');
 function setLefty(on){ pad.classList.toggle('lefty', on); try { localStorage.setItem('cc-lefty', on ? '1' : '0'); } catch(e){} }
 try { setLefty(localStorage.getItem('cc-lefty') === '1'); } catch(e){}
 $('swapBtn').addEventListener('click', () => setLefty(!pad.classList.contains('lefty')));
-function syncCam(){ $('camBtn').textContent = 'Camera moves: ' + (camMove ? 'on' : 'off'); $('camBtn').setAttribute('aria-pressed', camMove ? 'true' : 'false'); }
+function syncCam(){ $('camBtn').textContent = 'Camera: ' + ({ close: 'over the shoulder', full: 'full board', still: 'still' })[camMode]; $('camBtn').setAttribute('aria-pressed', camMove ? 'true' : 'false'); }
 function syncCtrl(){ $('ctrlBtn').textContent = 'Controls: ' + (ctrlMode === 'drag' ? 'drag anywhere' : 'thumbstick'); pad.classList.toggle('drag', ctrlMode === 'drag'); }
 $('ctrlBtn').addEventListener('click', () => { ctrlMode = ctrlMode === 'drag' ? 'stick' : 'drag'; drag.px = drag.py = 0; drag.id = null; releaseStick(); try { localStorage.setItem('cc-ctrl', ctrlMode); } catch(e){} syncCtrl(); });
 syncCtrl();
@@ -2547,7 +2655,7 @@ function syncSound(){ $('musicBtn').textContent = 'Music: ' + (SND.musicOn ? 'on
 $('musicBtn').addEventListener('click', () => { SND.init(); SND.setMusic(!SND.musicOn); syncSound(); });
 $('sfxBtn').addEventListener('click', () => { SND.init(); SND.setSfx(!SND.sfxOn); syncSound(); });
 syncSound();
-$('camBtn').addEventListener('click', () => { camMove = !camMove; try { localStorage.setItem('cc-cam', camMove ? '1' : '0'); } catch(e){} syncCam(); });
+$('camBtn').addEventListener('click', () => { camMode = ({ close: 'full', full: 'still', still: 'close' })[camMode]; camMove = camMode !== 'still'; try { localStorage.setItem('cc-cam2', camMode); } catch(e){} syncCam(); });
 syncCam();
 
 const wb = $('wardBtn');
