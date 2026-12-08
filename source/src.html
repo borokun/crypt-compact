@@ -367,7 +367,7 @@ td.n{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--bone-
         <button class="quiet" id="pRestart" type="button">Restart</button>
         <button class="ghost" id="botBtn" type="button" aria-pressed="false">Let the computer play</button>
         <button class="quiet" id="swapBtn" type="button">Swap control sides</button>
-        <button class="quiet" id="camBtn" type="button" aria-pressed="true">Camera: over the shoulder</button>
+        <button class="quiet" id="camBtn" type="button" aria-pressed="true">Camera: wide lens</button>
         <button class="quiet" id="ctrlBtn" type="button">Controls: drag</button>
         <button class="quiet" id="musicBtn" type="button">Music: on</button>
         <button class="quiet" id="sfxBtn" type="button">Sound effects: on</button>
@@ -1932,8 +1932,10 @@ const SKY_M = 0.45, FG_DEPTH = 1.6;
 const SKY_LAYERS = [ { key: 'sky', depth: 0.05 }, { key: 'peaks', depth: 0.12 }, { key: 'clouds', depth: 0.25, drift: 7 }, { key: 'mist', depth: 0.5 } ];
 let rigM = null, skyArt = {}, cloudTile = 0, fgArt = null, chainArt = null, nearOrbs = [], ash = [], camLast = performance.now();
 // camera: 'close' = over the shoulder, following Wren; 'full' = the whole board, gentle lean; 'still' = no camera motion
-let camMode = reduceMotion ? 'still' : 'close';
-try { const v = localStorage.getItem('cc-cam2'); if (v === 'close' || v === 'full' || v === 'still') camMode = v; } catch(e){}
+// 'lens' = wide-angle: the whole board stays on screen, but the patch around Wren is magnified and the edges squeezed, like an eye
+let camMode = reduceMotion ? 'still' : 'lens';
+try { const v = localStorage.getItem('cc-cam3'); if (v === 'lens' || v === 'close' || v === 'full' || v === 'still') camMode = v; } catch(e){}
+const LENS = { k: 0, fx: .5, fy: .6, cv: null, g: null, cols: 18, rows: 28, sx: .2, sy: .16, pow: 1 };
 let camMove = camMode !== 'still';
 const rig = { cur: { ax: 180, ay: 320, px: 0, py: 0, z: 1, roll: 0 }, focus: .3, shut: 0, lb: 0, cut: -1, prev: 'closed', primed: false };
 function layerCanvas(r, wMul = 1 + 2*SKY_M){
@@ -2234,6 +2236,26 @@ function drawEdgeArrows(sc){
     sc.beginPath(); sc.moveTo(9, 0); sc.lineTo(-6, -6.5); sc.lineTo(-3, 0); sc.lineTo(-6, 6.5); sc.closePath(); sc.fill(); sc.stroke(); sc.restore();
   }
 }
+// wide-angle lens: a smooth bulge centred on Wren. Each axis is remapped so its middle is magnified and its ends squeezed;
+// the ends stay where they are, so nothing on the board ever leaves the screen
+function lensEdges(n, f, sig, k){
+  const m = [], e = [0]; let tot = 0;
+  for (let i = 0; i < n; i++){ const u = (i + .5)/n, d = (u - f)/sig, v = 1 + k*Math.exp(-d*d); m.push(v); tot += v; }
+  for (let i = 0; i < n; i++) e.push(e[i] + m[i]/tot);
+  e[n] = 1; return e;
+}
+function lensBlit(sc){
+  const L = LENS, W = L.cv.width, H = L.cv.height, k = L.k*L.pow;
+  const ex = lensEdges(L.cols, L.fx, L.sx, k), ey = lensEdges(L.rows, L.fy, L.sy, k);
+  sc.setTransform(1, 0, 0, 1, 0, 0);
+  for (let j = 0; j < L.rows; j++){
+    const sy0 = j/L.rows*H, sh = H/L.rows, dy0 = Math.floor(ey[j]*H), dy1 = Math.ceil(ey[j + 1]*H);
+    for (let i = 0; i < L.cols; i++){
+      const sx0 = i/L.cols*W, sw = W/L.cols, dx0 = Math.floor(ex[i]*W), dx1 = Math.ceil(ex[i + 1]*W);
+      sc.drawImage(L.cv, sx0, sy0, sw, sh, dx0, dy0, dx1 - dx0 + 1, dy1 - dy0 + 1);
+    }
+  }
+}
 // the screen transform with the camera's move folded in (device pixels)
 function rigSet(c, a, b, cc, d, e, f){
   if (!rigM){ c.setTransform(a, b, cc, d, e, f); return; }
@@ -2259,6 +2281,17 @@ function draw(){
   }
   // the toy and the fight: the middle plane, moved by the camera
   const c = rig.cur;
+  // the lens eases in for the fight only, and follows Wren smoothly
+  { const on = camMode === 'lens' && camMove && state === 'play' && hero, a = 1 - Math.exp(-rdt*3);
+    LENS.k += ((on ? 1 : 0) - LENS.k)*a; if (LENS.k < .004 && !on) LENS.k = 0;
+    if (hero){ const Hs = toScr(proj(hero.x, hero.y)), fx = (c.ax + c.px + (Hs.x - c.ax)*c.z)/cssW, fy = (c.ay + c.py + (Hs.y - c.ay)*c.z)/cssH, b = 1 - Math.exp(-rdt*6);
+      LENS.fx += (Math.max(.1, Math.min(.9, fx)) - LENS.fx)*b; LENS.fy += (Math.max(.1, Math.min(.9, fy)) - LENS.fy)*b; } }
+  const useLens = LENS.k > 0;
+  if (useLens){
+    if (!LENS.cv || LENS.cv.width !== cv.width || LENS.cv.height !== cv.height){ LENS.cv = document.createElement('canvas'); LENS.cv.width = cv.width; LENS.cv.height = cv.height; LENS.g = LENS.cv.getContext('2d'); }
+    LENS.g.setTransform(1, 0, 0, 1, 0, 0); LENS.g.clearRect(0, 0, cv.width, cv.height);
+    ctx = mainCtx = LENS.g;
+  }
   rigM = new DOMMatrix().scale(dpr).translate(c.ax + c.px, c.ay + c.py).rotate(c.roll*180/Math.PI).scale(c.z).translate(-c.ax, -c.ay).scale(1/dpr);
   try {
     rigSet(ctx, dpr*camS,0,0,dpr*camS,-VX*dpr*camS,-VY*dpr*camS);
@@ -2273,7 +2306,8 @@ function draw(){
       ctx.fillStyle = `rgba(154,114,170,${e*.92})`; fillWide();
       drawClosed(e, 1.6 - e*0.6);
     }
-  } finally { rigM = null; }
+  } finally { rigM = null; ctx = mainCtx = screenCtx; }
+  if (useLens) lensBlit(sc);
   drawNear(sc, rdt);
   if (camMode === 'close' && state === 'play' && !paused) drawEdgeArrows(sc);
   if (freezeT > 0 && (state === 'ending' || state === 'defeat')){ sc.setTransform(dpr, 0, 0, dpr, 0, 0); sc.fillStyle = `rgba(${flashCol},${(freezeT/FREEZE_T)*(reduceMotion ? .2 : .55)})`; sc.fillRect(0, 0, cssW, cssH); }
@@ -2639,7 +2673,7 @@ const pad = $('pad');
 function setLefty(on){ pad.classList.toggle('lefty', on); try { localStorage.setItem('cc-lefty', on ? '1' : '0'); } catch(e){} }
 try { setLefty(localStorage.getItem('cc-lefty') === '1'); } catch(e){}
 $('swapBtn').addEventListener('click', () => setLefty(!pad.classList.contains('lefty')));
-function syncCam(){ $('camBtn').textContent = 'Camera: ' + ({ close: 'over the shoulder', full: 'full board', still: 'still' })[camMode]; $('camBtn').setAttribute('aria-pressed', camMove ? 'true' : 'false'); }
+function syncCam(){ $('camBtn').textContent = 'Camera: ' + ({ lens: 'wide lens', close: 'over the shoulder', full: 'full board', still: 'still' })[camMode]; $('camBtn').setAttribute('aria-pressed', camMove ? 'true' : 'false'); }
 function syncCtrl(){ $('ctrlBtn').textContent = 'Controls: ' + (ctrlMode === 'drag' ? 'drag anywhere' : 'thumbstick'); pad.classList.toggle('drag', ctrlMode === 'drag'); }
 $('ctrlBtn').addEventListener('click', () => { ctrlMode = ctrlMode === 'drag' ? 'stick' : 'drag'; drag.px = drag.py = 0; drag.id = null; releaseStick(); try { localStorage.setItem('cc-ctrl', ctrlMode); } catch(e){} syncCtrl(); });
 syncCtrl();
@@ -2647,7 +2681,7 @@ function syncSound(){ $('musicBtn').textContent = 'Music: ' + (SND.musicOn ? 'on
 $('musicBtn').addEventListener('click', () => { SND.init(); SND.setMusic(!SND.musicOn); syncSound(); });
 $('sfxBtn').addEventListener('click', () => { SND.init(); SND.setSfx(!SND.sfxOn); syncSound(); });
 syncSound();
-$('camBtn').addEventListener('click', () => { camMode = ({ close: 'full', full: 'still', still: 'close' })[camMode]; camMove = camMode !== 'still'; try { localStorage.setItem('cc-cam2', camMode); } catch(e){} syncCam(); });
+$('camBtn').addEventListener('click', () => { camMode = ({ lens: 'close', close: 'full', full: 'still', still: 'lens' })[camMode]; camMove = camMode !== 'still'; try { localStorage.setItem('cc-cam3', camMode); } catch(e){} syncCam(); });
 syncCam();
 
 const wb = $('wardBtn');
