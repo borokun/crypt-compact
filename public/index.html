@@ -273,7 +273,6 @@ td.n{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--bone-
         <p class="eyebrow">Daily level <span id="dNum">#1</span> · <span id="dDate"></span></p>
         <h2 id="dName">The Weeping Chandelier</h2>
         <div class="dgrid">
-          <div class="dbox"><span class="dlabel">Patterns · <span id="dHp">270 HP</span> · 100 health</span><ul class="chips" id="dPats"></ul></div>
         </div>
         <div class="ranked" id="dRanked">
           <span class="dlabel">Your ranked try</span>
@@ -2569,9 +2568,6 @@ document.addEventListener('dblclick', e => { if (!e.target.closest('.layer')) e.
 function renderDaily(){
   $('dNum').textContent = '#' + DAILY.num; $('dDate').textContent = DAILY.label;
   $('dName').textContent = DAILY.name;
-  $('dHp').textContent = DAILY.phase.hp + ' HP';
-  $('dPats').innerHTML = '';
-  for (const l of DAILY.labels){ const li = document.createElement('li'); li.className = 'chip'; li.textContent = l; $('dPats').appendChild(li); }
   const r = loadRec(), d = r.days[String(DAILY.seed)], k = d && d.ranked;
   if (k){
     $('dScore').textContent = k.total.toLocaleString() + ' points';
