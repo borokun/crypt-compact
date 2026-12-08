@@ -1935,7 +1935,7 @@ let rigM = null, skyArt = {}, cloudTile = 0, fgArt = null, chainArt = null, near
 // 'lens' = wide-angle: the whole board stays on screen, but the patch around Wren is magnified and the edges squeezed, like an eye
 let camMode = reduceMotion ? 'still' : 'lens';
 try { const v = localStorage.getItem('cc-cam3'); if (v === 'lens' || v === 'close' || v === 'full' || v === 'still') camMode = v; } catch(e){}
-const LENS = { k: 0, fx: .5, fy: .6, cv: null, g: null, cols: 18, rows: 28, sx: .2, sy: .16, pow: 1 };
+const LENS = { k: 0, fx: .5, fy: .6, cv: null, g: null, cols: 18, rows: 28, sx: .2, sy: .16, pow: .55 };
 let camMove = camMode !== 'still';
 const rig = { cur: { ax: 180, ay: 320, px: 0, py: 0, z: 1, roll: 0 }, focus: .3, shut: 0, lb: 0, cut: -1, prev: 'closed', primed: false };
 function layerCanvas(r, wMul = 1 + 2*SKY_M){
@@ -2031,7 +2031,18 @@ function camTarget(){
   if (!camMove || !ready || !hero || !(state === 'play' || state === 'won' || state === 'ending' || state === 'defeat')) return T;
   const H = toScr(proj(hero.x, hero.y)), B = toScr(proj(boss.x, boss.y - 70));
   const cine = state === 'won' || state === 'ending' || state === 'defeat';
-  if (camMode === 'close' && !cine){
+  if (camMode === 'lens' && !cine){
+    // close-up on the fight: the floor's full width fills the screen edge to edge, Dracula's head stays under the HUD,
+    // the front row sits just above the controls; the photo's decorative margins are cropped away
+    const L = toScr(proj(-12, 622)), R = toScr(proj(372, 622)), F = toScr(proj(180, 640));
+    const top = playBox.t + 96, bot = playBox.b - 6;
+    let z = Math.min(cssW*.99/(R.x - L.x), (bot - top)/Math.max(40, F.y - B.y), 1.7);
+    z = Math.max(1, z); if (slowT > 0) z *= 1.04;
+    const cx = (L.x + R.x)/2;
+    T.ax = cx; T.ay = F.y; T.z = z; T.px = cssW/2 - cx - Math.max(-8, Math.min(8, (H.x - cx)*.04)); T.py = bot - F.y; T.rate = 3.5;
+    T.roll = -Math.max(-1, Math.min(1, (hero.ivx || 0)/SPEED))*0.012 + (boss.fury ? Math.sin(time*.55)*0.01 : 0);
+    if (slowT > 0){ T.focus = 1; T.rate = 5; }
+  } else if (camMode === 'close' && !cine){
     // over the shoulder: Wren low and a little left of centre, Dracula always in frame ahead, the camera leaning where Wren is going
     const top = playBox.t + 96, bot = playBox.b - 26, gap = Math.max(40, H.y - B.y);
     let z = Math.max(1.0, Math.min(1.65, (bot - top)/gap));
